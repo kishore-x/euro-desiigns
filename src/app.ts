@@ -1243,8 +1243,11 @@ const BRAND = {
 };
 function brandLogo(size=44){
   return `<svg viewBox="0 0 48 48" style="width:${size}px;height:${size}px" xmlns="http://www.w3.org/2000/svg" aria-label="Euro Desiigns">
-    <rect x="1" y="1" width="46" height="46" rx="11" fill="#E23B2E"/>
-    <text x="24" y="25" text-anchor="middle" dominant-baseline="central" font-family="Inter, Arial, sans-serif" font-weight="800" font-size="19" letter-spacing="-1.2" fill="#fff">ED</text>
+    <circle cx="24" cy="24" r="23" fill="#C23A2D"/>
+    <rect x="11" y="15.5" width="9.5" height="3.3" fill="#fff"/>
+    <rect x="11" y="22.0" width="9.5" height="3.3" fill="#fff"/>
+    <rect x="11" y="28.5" width="9.5" height="3.3" fill="#fff"/>
+    <path d="M23 15.5 H28 A8.15 8.15 0 0 1 28 31.8 H23 Z M26.3 18.8 H27 A4.85 4.85 0 0 1 27 28.5 H26.3 Z" fill="#fff" fill-rule="evenodd"/>
   </svg>`;
 }
 function reportLetterhead(title:string){
