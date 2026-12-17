@@ -1,0 +1,24 @@
+{
+  "name": "euro-desiigns",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Euro Desiigns — Material Transfer & Inventory Tracking",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "watch": "tsc -p tsconfig.json --watch",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p server/tsconfig.json",
+    "start": "npm run build && node --disable-warning=ExperimentalWarning server/server.ts",
+    "dev": "tsc -p tsconfig.json && (tsc -p tsconfig.json --watch --preserveWatchOutput & node --disable-warning=ExperimentalWarning --watch server/server.ts)"
+  },
+  "dependencies": {
+    "@libsql/client": "^0.15.15"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "typescript": "^5.9.3"
+  },
+  "type": "module",
+  "engines": {
+    "node": "22.x"
+  }
+}
