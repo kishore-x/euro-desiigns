@@ -6,3 +6,8 @@ js/
 data/
 .vercel
 .env*
+
+backend/dist/
+backups/
+backup.sh
+src*.b64
