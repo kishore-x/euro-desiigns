@@ -59,11 +59,7 @@ interface Workspace { id:string; name:string; data:MTState }
 interface AppUser { id:string; username:string; password:string; name:string; role:Role; allowedSites:string[]|'all' }
 interface Store { workspaces:Workspace[]; currentWs:string; users?:AppUser[] }
 const ROLE_TITLE:Record<Role,string>={ purchase:'Purchase Manager', store:'Storekeeper', site:'Site Manager' };
-function seedUsers(firstWsId:string):AppUser[]{ return [
-  { id:'U-PUR', username:'purchase', password:'purchase123', name:'Head Office',  role:'purchase', allowedSites:'all' },
-  { id:'U-STO', username:'store',    password:'store123',    name:'R. Suresh',    role:'store',    allowedSites:[firstWsId] },
-  { id:'U-SIT', username:'site',     password:'site123',     name:'Site Manager', role:'site',     allowedSites:[firstWsId] },
-]; }
+function seedUsers(_first:string):AppUser[]{ return []; }
 function migrate(s: any): MTState {
   s.materials=s.materials||[]; s.locations=s.locations||[]; s.requests=s.requests||[]; s.transfers=s.transfers||[];
   s.receipts=s.receipts||[]; s.movements=s.movements||[];
@@ -84,15 +80,51 @@ function migrateStore(o:any): Store {
   if(!Array.isArray(st.users) || !st.users.length) st.users=seedUsers(st.workspaces[0]?.id||'ws-1');
   return st;
 }
-function loadStore(): Store {
-  try{ const r=localStorage.getItem(LS); if(r) return migrateStore(JSON.parse(r)); }catch{}
-  return { workspaces:[{id:'ws-1', name:'Euro Desiigns', data:clone(SEED)}], currentWs:'ws-1', users:seedUsers('ws-1') };
-}
+function loadStore(): Store { return { workspaces:[{id:'ws-1', name:'Euro Desiigns', data:clone(SEED)}], currentWs:'ws-1', users:[] }; }
 let store: Store = loadStore();
+let session: Session|null = null;
 const curWs=()=>store.workspaces.find(w=>w.id===store.currentWs)||store.workspaces[0];
 const wsName=()=>curWs()?curWs().name:'Site';
 let state: MTState = curWs().data;
-function save(){ try{ localStorage.setItem(LS, JSON.stringify(store)); }catch{} if(typeof syncPush==='function') syncPush(LS, store); }
+const READ_LS='mtts-read-notes';
+function readLocalNotes():string[]{ try{ return JSON.parse(localStorage.getItem(READ_LS)||'[]'); }catch{ return []; } }
+/** Only the per-browser 'notifications read' marker is kept locally; every business change goes through the server API. */
+function save(){ try{ localStorage.setItem(READ_LS, JSON.stringify(state.settings.readNotes||[])); }catch{} }
+
+/* ---------- server API ---------- */
+async function api(method:string, path:string, body?:unknown): Promise<any>{
+  const h:Record<string,string>={};
+  if(body!==undefined) h['Content-Type']='application/json';
+  if(method==='POST') h['Idempotency-Key']=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():(Date.now()+'-'+Math.random());
+  const res=await fetch('api/'+path,{ method, headers:h, body:body===undefined?undefined:JSON.stringify(body), credentials:'same-origin' });
+  const j=await res.json().catch(()=>({}));
+  if(res.status===401 && path!=='auth/login' && path!=='auth/me'){ session=null; saveSession(); showLogin(); throw new Error('Please sign in again'); }
+  if(!res.ok){ const d=Array.isArray(j.detail)?(' ('+j.detail.join('; ')+')'):''; throw new Error((j.message||('Request failed ('+res.status+')'))+d); }
+  return j;
+}
+let _rev='';
+/** Load the whole dataset from the server. With force=false returns false when nothing changed since the last pull. */
+async function pullState(force=true): Promise<boolean>{
+  const r=await api('GET','state'+(!force&&_rev?'?since='+encodeURIComponent(_rev):''));
+  if(r.unchanged) return false;
+  _rev=r.rev; delete r.rev;
+  r.settings.readNotes=readLocalNotes();
+  const w=curWs(); w.data=migrate(r); w.name=r.settings.company||w.name; state=w.data;
+  return true;
+}
+let _busy=false;
+/** Run one server action, refresh the data, then close the dialog and redraw. Ignores clicks while one is running. */
+async function act(fn:()=>Promise<string|void>, after?:()=>void){
+  if(_busy) return; _busy=true;
+  try{
+    const msg=await fn();
+    await pullState();
+    closeModal(); renderSidebar(); renderTopbar();
+    if(after) after(); else renderView();
+    if(msg) toast(msg);
+  }catch(e:any){ toast(e&&e.message?e.message:'Something went wrong'); }
+  finally{ _busy=false; }
+}
 
 /* Live refresh: sync.ts calls this when another user's change arrives from the
    server (it has already written the new data to localStorage). Re-read the
@@ -102,63 +134,12 @@ function save(){ try{ localStorage.setItem(LS, JSON.stringify(store)); }catch{} 
 let _liveDeferred=false;
 function liveRefresh(){
   try{
-    const prevWs=store.currentWs;
-    store=loadStore();
-    if(store.workspaces.find(w=>w.id===prevWs)) store.currentWs=prevWs; // keep the site I'm viewing
-    state=curWs().data;
-    const ids=allowedWsIds(); if(!ids.includes(store.currentWs) && ids.length){ store.currentWs=ids[0]; state=curWs().data; }
     renderSidebar(); renderTopbar();
     const layer=document.getElementById('layer');
     const modalOpen=!!(layer && layer.innerHTML.trim().length>0);
     if(modalOpen) _liveDeferred=true; else renderView();
   }catch(err){ console.error('liveRefresh failed:',err); }
 }
-function resetData(){ const w=curWs(); w.data=clone(SEED); state=w.data; save(); go('dashboard'); toast('Demo data reset'); }
-function switchWs(id:string){ const w=store.workspaces.find(x=>x.id===id); if(!w) return; if(!allowedWsIds().includes(id)) return toast('You do not have access to that site'); store.currentWs=id; state=w.data; save(); view='dashboard'; curTransfer=''; closeModal(); renderSidebar(); renderTopbar(); renderView(); toast('Switched to '+w.name); }
-function addSite(siteName:string, centralName:string){
-  const id='ws-'+Date.now().toString(36);
-  const data:MTState={ materials:[], locations:[
-      { id:'CST-01', code:'LOC-001', name:centralName||'Central Store', type:'store', person:'', contact:'', address:'', active:true },
-      { id:'SITE-01', code:'LOC-002', name:siteName, type:'site', person:'', contact:'', address:'', active:true },
-    ], requests:[], transfers:[], receipts:[], movements:[], settings:clone(SEED.settings) };
-  store.workspaces.push({id, name:siteName, data}); store.currentWs=id; state=data;
-  // grant the creator access to the new site (purchase already sees all)
-  const u=(store.users||[]).find(x=>x.id===session?.userId);
-  if(u && u.allowedSites!=='all') u.allowedSites=[...u.allowedSites, id];
-  save(); view='master'; curTransfer=''; closeModal(); renderSidebar(); renderTopbar(); renderView();
-  toast('New site "'+siteName+'" created — add materials to begin');
-}
-function openSiteSwitcher(){
-  const list=allowedWorkspaces();
-  const canDel=(isPurchase()||isStore()) && store.workspaces.length>1;
-  const rows=list.map(w=>`<div class="ws-row ${w.id===store.currentWs?'on':''}">
-    <button class="ws-pick" onclick="switchWs('${jsid(w.id)}')">${svg(IC.locations,16)} <span class="ws-nm">${esc(w.name)}</span>${w.id===store.currentWs?'<span class="ws-cur">Current</span>':''}</button>
-    ${canDel?`<button class="ws-del" title="Delete site" onclick="deleteSiteConfirm('${jsid(w.id)}')">${svg(IC.trash,15)}</button>`:''}
-  </div>`).join('');
-  const sub=isPurchase()?'All sites — Head Office view':(list.length>1?'You can access '+list.length+' sites':'Switch or add a site');
-  openModal(`<div class="modal" style="width:min(400px,92vw)">${mh(IC.locations,'Sites / Projects',sub)}
-    <div class="m-body" style="padding:10px">${rows}
-      ${(isPurchase()||isStore())?`<button class="menu-row add" onclick="closeModal();openAddSite()">${svg(IC.plus,16)} Add New Site</button>`:''}
-    </div></div>`);
-}
-function deleteSiteConfirm(id:string){ const w=store.workspaces.find(x=>x.id===id); if(!w) return; if(confirm('Delete site "'+w.name+'" and all its data? This cannot be undone.')) deleteSite(id); }
-function deleteSite(id:string){
-  if(store.workspaces.length<=1) return toast('At least one site is required');
-  const w=store.workspaces.find(x=>x.id===id); if(!w) return;
-  if(id===store.currentWs){ const other=store.workspaces.find(x=>x.id!==id)!; store.currentWs=other.id; state=other.data; view='dashboard'; curTransfer=''; }
-  store.workspaces=store.workspaces.filter(x=>x.id!==id);
-  save(); renderSidebar(); renderTopbar(); renderView(); openSiteSwitcher(); toast('Site "'+w.name+'" removed');
-}
-function openAddSite(){
-  openModal(`<div class="modal">${mh(IC.plus,'Add New Site','A fresh, empty site with all the same modules')}
-    <div class="m-body"><div class="grid2">
-      <div class="fld col2"><label>Site name <span class="req">*</span></label><input class="f" id="ns-site" placeholder="e.g. Site 2 · Chennai Project"></div>
-      <div class="fld col2"><label>Central store name</label><input class="f" id="ns-central" value="Central Store"></div>
-    </div><div class="hint">${svg(IC.alert,14)} The new site starts empty. Go to <b>Master Items</b> to add materials & opening stock, then begin transfers.</div></div>
-    <div class="m-foot"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn" onclick="submitAddSite()">Create Site</button></div></div>`);
-}
-function submitAddSite(){ const n=val('ns-site'); if(!n) return toast('Enter a site name'); addSite(n, val('ns-central')); }
-
 /* ---------- lookups ---------- */
 const material=(c:string)=>state.materials.find(m=>m.code===c);
 const matName=(c:string)=>{ const m=material(c); return m?m.name:c; };
@@ -214,12 +195,6 @@ function nextId(prefix:string, arrKey:'transfers'|'receipts'|'materials'|'locati
   let max=0; (state[arrKey] as any[]).forEach(x=>{ const m=String(x[field]||'').match(/(\d+)\s*$/); if(m){ const n=+m[1]; if(n>max)max=n; } });
   return prefix+String(max+1).padStart(4,'0');
 }
-function addMovement(mv:Partial<Movement>){
-  const m:Movement={ id:'MV-'+(1000+state.movements.length+1), code:mv.code!, qty:mv.qty!, from:mv.from!, to:mv.to!,
-    type:mv.type||'ADJUST', ref:mv.ref||'', person:mv.person||me(),
-    txnDate:mv.txnDate||nowDate(), date:nowDate(), time:nowTime() };
-  state.movements.push(m);
-}
 function toast(msg:string){ const t=document.getElementById('toast'); if(!t) return; t.innerHTML=svg(IC.check)+'<span>'+msg+'</span>'; t.classList.add('on'); clearTimeout(window._tt); window._tt=setTimeout(()=>t.classList.remove('on'),2600); }
 function esc(s:any){ return String(s==null?'':s).replace(/[&<>"'`]/g,c=>(({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','`':'&#96;'} as any)[c])); }
 function jsid(s:any){ return String(s==null?'':s).replace(/[^A-Za-z0-9 _.\/:-]/g,''); }
@@ -227,7 +202,7 @@ function jsid(s:any){ return String(s==null?'':s).replace(/[^A-Za-z0-9 _.\/:-]/g
 /* ---------- auth / sessions / roles (per browser, local) ---------- */
 interface Session { userId:string; name:string; role:Role; title:string; allowedSites:string[]|'all'; }
 const SESS_LS='mtts-session';
-let session: Session|null = (()=>{ try{ const r=localStorage.getItem(SESS_LS); if(r) return JSON.parse(r); }catch{} return null; })();
+
 function saveSession(){ try{ session?localStorage.setItem(SESS_LS,JSON.stringify(session)):localStorage.removeItem(SESS_LS); }catch{} }
 function me(){ return session?session.name:(state?state.settings.user:'User'); }
 const role=()=>session?session.role:'store';
@@ -244,22 +219,25 @@ const canManageStock=()=>isStore()||isPurchase();  // add/edit materials, adjust
 function allowedWsIds(){ if(!session) return store.workspaces.map(w=>w.id); return session.allowedSites==='all'?store.workspaces.map(w=>w.id):session.allowedSites; }
 function allowedWorkspaces(){ const ids=new Set(allowedWsIds()); return store.workspaces.filter(w=>ids.has(w.id)); }
 
-function doLogin(){
-  const u=val('lg-user').toLowerCase(), pw=val('lg-pass');
-  const acc=(store.users||[]).find(x=>x.username.toLowerCase()===u && x.password===pw);
-  if(!acc) return toast('Invalid username or password');
-  loginUser(acc);
+let QUICK:string[]=[];
+async function quickLogin(u:string){
+  try{ const r=await api('POST','auth/quick',{username:u}); applyMe(r.user); await pullState(); view='dashboard'; curTransfer=''; document.body.classList.remove('logged-out'); boot(); toast('Signed in as '+session!.title); }
+  catch(e:any){ toast(e&&e.message?e.message:'Sign-in failed'); }
 }
-function loginUser(acc:AppUser){
-  session={ userId:acc.id, name:acc.name, role:acc.role, title:ROLE_TITLE[acc.role], allowedSites:acc.allowedSites };
-  saveSession();
-  // make sure the active site is one this user may access
-  const ids=allowedWsIds(); if(!ids.includes(store.currentWs) && ids.length){ store.currentWs=ids[0]; state=curWs().data; }
-  view='dashboard'; curTransfer=''; document.body.classList.remove('logged-out'); boot();
-  toast('Signed in as '+session.title);
+async function doLogin(){
+  const u=val('lg-user'), pw=val('lg-pass'); if(!u||!pw) return toast('Enter your username and password');
+  try{
+    const r=await api('POST','auth/login',{username:u,password:pw});
+    applyMe(r.user); await pullState();
+    view='dashboard'; curTransfer=''; document.body.classList.remove('logged-out'); boot();
+    toast('Signed in as '+session!.title);
+  }catch(e:any){ toast(e&&e.message?e.message:'Sign-in failed'); }
 }
-function loginAs(r:Role){ const acc=(store.users||[]).find(x=>x.role===r); if(acc) loginUser(acc); }
-function logout(){ session=null; saveSession(); view='dashboard'; boot(); }
+function applyMe(m:any){
+  const r:Role = m.role==='admin'?'purchase':m.role;
+  session={ userId:m.id, name:m.name, role:r, title:ROLE_TITLE[r], allowedSites:'all' }; saveSession();
+}
+async function logout(){ try{ await api('POST','auth/logout'); }catch{} session=null; saveSession(); _rev=''; view='dashboard'; boot(); }
 
 /* ---------- notifications ----------
    Two kinds, newest first:
@@ -336,7 +314,6 @@ function renderSidebar(){
     ${items.map(n=>`<button class="nav-item ${view===n[0]?'active':''}" onclick="go('${n[0]}')">${svg(IC[n[0]]||IC.dashboard)}<span>${n[1]}</span>${badge(n[0])}</button>`).join('')}`).join('');
   document.getElementById('sidebar')!.innerHTML=`
     <div class="logo">${brandLogo(34)}<b class="ql">EURO DESIIGNS<span>Construction &amp; Interior</span></b></div>
-    ${(isPurchase()||isStore()||allowedWorkspaces().length>1)?`<button class="site-switch" onclick="openSiteSwitcher()" title="Switch / add site"><div class="ss-ic">${svg(IC.locations,16)}</div><div class="ss-t"><span>${isPurchase()?'HEAD OFFICE · SITE':'ACTIVE SITE'}</span><b>${esc(wsName())}</b></div>${svg(IC.chev,16)}</button>`:''}
     <nav class="nav">${sections}</nav>
     <div class="side-foot">v1.0 · Phase 1 Pilot · ${esc(central()?central()!.name:'')} → ${esc(sites()[0]?sites()[0].name:'')}</div>`;
 }
@@ -352,7 +329,6 @@ function renderTopbar(){
       <button class="user-chip" title="Sign out" onclick="logout()"><div class="avatar">${esc(initials)}</div><div class="u"><b>${esc(u)}</b><span>${esc(r)}</span></div>${svg(IC.chev,16)}</button>
     </div>`;
 }
-function switchRole(){ state.settings.role = isStore()?'site':'store'; save(); if(!navItems().some(n=>n[0]===view)) view='dashboard'; renderSidebar(); renderTopbar(); renderView(); toast('Now acting as '+(isStore()?'Storekeeper':'Site Manager')); }
 function go(v:string){ if(!navItems().some(n=>n[0]===v)&&v!==v){} view=v; curTransfer=''; renderSidebar(); renderView(); window.scrollTo(0,0); }
 function openNotes(){
   const notes=siteNotes(); const read=state.settings.readNotes||[];
@@ -542,16 +518,13 @@ function submitMaterial(code:string){
   const c=val('m-code'), name=val('m-name'), unit=val('m-unit');
   if(!c||!name||!unit) return toast('Code, name and unit are required');
   if(!code && material(c)) return toast('Material code already exists');
-  const rec:Material={ code:c, name, category:val('m-cat'), unit, description:val('m-desc'), active:val('m-active')==='1' };
-  if(code){ const i=state.materials.findIndex(m=>m.code===code); state.materials[i]={...state.materials[i],...rec,code}; }
-  else state.materials.push(rec);
-  save(); closeModal(); renderView(); toast('Material '+(code?'updated':'added'));
+  const rec={ name, category:val('m-cat')||'Other', unit, description:val('m-desc'), active:val('m-active')==='1' };
+  act(async()=>{ if(code) await api('PATCH','materials/'+encodeURIComponent(code),rec); else await api('POST','materials',{code:c,...rec}); return 'Material '+(code?'updated':'added'); });
 }
 function toggleMaterial(code:string){
   const m=material(code); if(!m) return;
   const used=state.movements.some(mv=>mv.code===code)||state.transfers.some(t=>t.items.some(i=>i.code===code));
-  m.active=!m.active; save(); renderView();
-  toast(m.active?'Material activated':('Material deactivated'+(used?' (history preserved)':'')));
+  act(async()=>{ await api('PATCH','materials/'+encodeURIComponent(code),{active:!m.active}); return !m.active?'Material activated':('Material deactivated'+(used?' (history preserved)':'')); });
 }
 /* ---- Excel/CSV import ---- */
 function openImport(){
@@ -591,10 +564,8 @@ function impPreview(){
 function impCommit(){
   const {rows,errors}=parseImport();
   if(!rows.length) return toast(errors.length?'Fix the issues first':'Nothing to import');
-  rows.forEach(r=>state.materials.push(r));
-  save(); closeModal(); renderView(); toast(rows.length+' materials imported'+(errors.length?` (${errors.length} skipped)`:''));
+  act(async()=>{ const r=await api('POST','materials/import',{rows}); return r.imported+' materials imported'+(errors.length+r.errors.length?` (${errors.length+r.errors.length} skipped)`:''); });
 }
-
 /* ===========================================================
    LOCATIONS
    =========================================================== */
@@ -624,12 +595,13 @@ function openLocationForm(id?:string){
 }
 function submitLocation(id:string){
   const code=val('l-code'), name=val('l-name'); if(!code||!name) return toast('Code and name required');
-  const rec={ code, name, type:val('l-type') as LocType, person:val('l-person'), contact:val('l-contact'), address:val('l-addr'), active:val('l-active')==='1' };
-  if(id){ const i=state.locations.findIndex(l=>l.id===id); state.locations[i]={...state.locations[i],...rec,id}; }
-  else state.locations.push({ id:nextId('LOC','locations','id').replace('LOC','LOC-'), ...rec });
-  save(); closeModal(); renderView(); toast('Location '+(id?'updated':'added'));
+  const rec={ name, person:val('l-person'), contact:val('l-contact'), address:val('l-addr'), active:val('l-active')==='1' };
+  act(async()=>{
+    if(id) await api('PATCH','locations/'+encodeURIComponent(id),rec);
+    else await api('POST','locations',{ id:nextId('LOC','locations','id').replace('LOC','LOC-'), code, type:val('l-type'), ...rec });
+    return 'Location '+(id?'updated':'added');
+  });
 }
-
 /* ===========================================================
    OPENING STOCK
    =========================================================== */
@@ -656,15 +628,15 @@ function openAdjust(code:string){
 }
 function submitAdjust(code:string){
   const reason=val('a-reason'); if(!reason) return toast('A reason is required');
-  const date=val('a-date')||nowDate();
   const map:[string,number][]=[[CENTRAL_ID(),numVal('a-c')],[SITE_ID(),numVal('a-s')]];
   let n=0;
-  for(const [locId,target] of map){
-    const cur=onHand(code,locId); const diff=target-cur; if(Math.abs(diff)<1e-9) continue; n++;
-    if(diff>0) addMovement({code,qty:diff,from:'OPENING',to:locId,type:'ADJUST',ref:'Adj: '+reason,txnDate:date});
-    else addMovement({code,qty:-diff,from:locId,to:'LOSS',type:'ADJUST',ref:'Adj: '+reason,txnDate:date});
-  }
-  save(); closeModal(); renderView(); toast(n?'Stock adjusted':'No change');
+  act(async()=>{
+    for(const [locId,target] of map){
+      const diff=target-onHand(code,locId); if(Math.abs(diff)<1e-9) continue; n++;
+      await api('POST','stock/adjust',{code,locationId:locId,delta:diff,reason});
+    }
+    return n?'Stock adjusted':'No change';
+  });
 }
 function openOpeningImport(){
   openModal(`<div class="modal wide">${mh(IC.upload,'Import Opening Balances','Columns: Material Code, Central Qty, Site Qty')}
@@ -672,17 +644,17 @@ function openOpeningImport(){
     <div class="m-foot"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn" onclick="obCommit()">Import</button></div></div>`);
 }
 function obCommit(){
-  const txt=(document.getElementById('ob-text') as HTMLTextAreaElement).value; let n=0, skip=0;
+  const txt=(document.getElementById('ob-text') as HTMLTextAreaElement).value; let skip=0;
+  const jobs:{code:string;locationId:string;qty:number}[]=[]; const done=new Set<string>();
   txt.split(/\r?\n/).forEach(line=>{ const t=line.trim(); if(!t||/code/i.test(t.split(/[,\t]/)[0])) return;
-    const [code,c,s]=t.split(/\t|,/).map(x=>x.trim()); const m=material(code); if(!m){ skip++; return; }
+    const [code,c,s]=t.split(/\t|,/).map(x=>x.trim()); if(!material(code)){ skip++; return; }
     const cq=Number(c)||0, sq=Number(s)||0;
-    const dc=cq-onHand(code,CENTRAL_ID()); if(dc>0) addMovement({code,qty:dc,from:'OPENING',to:CENTRAL_ID(),type:'OPEN',ref:'Opening import'});
-    const ds=sq-onHand(code,SITE_ID()); if(ds>0) addMovement({code,qty:ds,from:'OPENING',to:SITE_ID(),type:'OPEN',ref:'Opening import'});
-    n++;
+    const dc=cq-onHand(code,CENTRAL_ID()); if(dc>0) jobs.push({code,locationId:CENTRAL_ID(),qty:openingOf(code,CENTRAL_ID())+dc});
+    const ds=sq-onHand(code,SITE_ID());    if(ds>0) jobs.push({code,locationId:SITE_ID(),qty:openingOf(code,SITE_ID())+ds});
+    done.add(code);
   });
-  save(); closeModal(); renderView(); toast(n+' balances imported'+(skip?` (${skip} unknown codes skipped)`:''));
+  act(async()=>{ for(const j of jobs) await api('POST','stock/opening',j); return done.size+' balances imported'+(skip?` (${skip} unknown codes skipped)`:''); });
 }
-
 /* ===========================================================
    MATERIAL REQUESTS  (site raises -> store approves -> transfer)
    =========================================================== */
@@ -748,11 +720,10 @@ function renderReqLines(){
 }
 function submitRequest(){
   if(!reqDraftItems.length) return toast('Add at least one material');
-  const r:MaterialRequest={ id:nextId('REQ-','requests','id'), requestedBy:val('rq-by')||me(), txnDate:val('rq-date')||nowDate(),
-    remarks:val('rq-remarks'), status:'PENDING', items:clone(reqDraftItems), createdAt:nowStamp() };
-  state.requests.push(r); reqDraftItems=[]; save(); closeModal(); go('requests'); toast('Request '+r.id+' sent to Head Office for approval');
+  let rid='';
+  act(async()=>{ const r=await api('POST','requests',{ siteId:SITE_ID(), txnDate:val('rq-date')||nowDate(), remarks:val('rq-remarks'), items:clone(reqDraftItems) }); rid=r.id; reqDraftItems=[]; return 'Request '+rid+' sent to Head Office for approval'; },
+    ()=>go('requests'));
 }
-
 /* ---- store: review request ---- */
 function openReviewRequest(id:string){
   const r=state.requests.find(x=>x.id===id); if(!r) return;
@@ -770,33 +741,21 @@ function openReviewRequest(id:string){
     <div class="m-foot"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn danger" onclick="rejectRequest('${jsid(r.id)}')">Reject</button><button class="btn" onclick="approveRequest('${jsid(r.id)}')">${svg(IC.check)} Approve &amp; Send Back</button></div></div>`);
 }
 function rejectRequest(id:string){
-  const r=state.requests.find(x=>x.id===id); if(!r) return;
-  r.status='REJECTED'; r.reviewedBy=me(); r.reviewedAt=nowStamp(); r.reviewNote=val('rv-note');
-  save(); closeModal(); renderSidebar(); renderView(); toast('Request '+r.id+' rejected');
+  act(async()=>{ await api('POST','requests/'+encodeURIComponent(id)+'/reject',{note:val('rv-note')}); return 'Request '+id+' rejected'; });
 }
 function approveRequest(id:string){
   const r=state.requests.find(x=>x.id===id); if(!r) return;
-  const trs=document.querySelectorAll('#layer tr[data-code]'); let total=0; const items:TransferItem[]=[];
+  const trs=document.querySelectorAll('#layer tr[data-code]'); let total=0; const approved:Record<string,number>={};
   for(const tr of Array.from(trs)){
     const code=(tr as HTMLElement).dataset.code!; const appr=Number((tr.querySelector('.rq-appr') as HTMLInputElement).value)||0;
-    const it=r.items.find(x=>x.code===code); if(it) it.approvedQty=appr;
-    if(appr>0){ items.push({code,qty:appr}); total+=appr; }
+    approved[code]=appr; total+=appr;
   }
   if(total<=0) return toast('Approve at least one quantity (or Reject)');
-  // Approve & Send in one step: Purchase Manager (office) dispatches the approved
-  // materials to the storekeeper. Office procures any shortfall, then the goods go
-  // into transit; the storekeeper's stock rises only after they confirm receipt.
-  const from=CENTRAL_ID(), to=SITE_ID();
-  const t:Transfer={ id:nextId('TR-','transfers','id'), docType:'DC', docNo:r.id.replace('REQ-','REQ'), txnDate:nowDate(),
-    from, to, remarks:'Approved from request '+r.id, status:'DRAFT', items:clone(items), createdBy:me(), createdAt:nowStamp() };
-  for(const it of items){ const avail=onHand(it.code,from); if(it.qty>avail) addMovement({code:it.code,qty:it.qty-avail,from:'PURCHASE',to:from,type:'PURCHASE',ref:'HO procure '+r.id,person:me()}); }
-  for(const it of items){ addMovement({code:it.code,qty:it.qty,from,to:'TRANSIT',type:'DISPATCH',ref:t.id,txnDate:t.txnDate,person:me()}); }
-  t.status='PENDING'; t.dispatchedBy=me(); t.dispatchedAt=nowStamp();
-  state.transfers.push(t);
-  r.status='APPROVED'; r.reviewedBy=me(); r.reviewedAt=nowStamp(); r.reviewNote=val('rv-note'); r.transferId=t.id;
-  save(); closeModal(); renderSidebar(); renderView(); toast('Approved & sent — '+num(total)+' units dispatched to '+locName(to)+' ('+t.id+'). Awaiting the storekeeper’s receipt.');
+  act(async()=>{
+    await api('POST','requests/'+encodeURIComponent(id)+'/approve',{approved,note:val('rv-note'),fromLocationId:CENTRAL_ID()});
+    return 'Approved & sent — '+num(total)+' units dispatched to '+locName(SITE_ID())+'. Awaiting the storekeeper’s receipt.';
+  });
 }
-
 /* ===========================================================
    MATERIAL TRANSFERS
    =========================================================== */
@@ -900,10 +859,9 @@ function submitResend(id:string){
     items.push({code,qty:q});
   }
   if(!items.length) return toast('Enter a resend quantity for at least one material');
-  const nt:Transfer={ id:nextId('TR-','transfers','id'), docType:t.docType, docNo:t.docNo+'-R', txnDate:nowDate(),
-    from:CENTRAL_ID(), to:t.to, remarks:'Replacement for '+t.id, status:'DRAFT', items:clone(items),
-    createdBy:me(), createdAt:nowStamp() };
-  state.transfers.push(nt); save(); closeModal(); openTransfer(nt.id); toast('Replacement draft '+nt.id+' created — ready to dispatch');
+  let nid='';
+  act(async()=>{ const r=await api('POST','transfers',{docType:t.docType,docNo:t.docNo+'-R'+(state.transfers.filter(x=>x.docType===t.docType&&x.docNo.startsWith(t.docNo+'-R')).length||''),from:CENTRAL_ID(),to:t.to,remarks:'Replacement for '+t.id,items}); nid=r.id; return 'Replacement draft '+nid+' created — ready to dispatch'; },
+    ()=>openTransfer(nid));
 }
 function receiptsPanel(t:Transfer){
   const rs=trReceipts(t.id); if(!rs.length) return '';
@@ -960,27 +918,22 @@ function renderDraftLines(){
 function saveTransfer(){
   const docNo=val('t-docno'); if(!docNo) return toast('Enter the DC / MTN number');
   if(!draftItems.length) return toast('Add at least one material');
-  const docType=val('t-doctype') as DocType, to=SITE_ID();
+  const docType=val('t-doctype') as DocType, to=SITE_ID(), from=CENTRAL_ID();
   const dup=state.transfers.find(t=>t.docType===docType&&t.docNo===docNo&&t.status!=='CANCELLED');
   if(dup) return toast(`${docType}-${docNo} already exists (${dup.id})`);
-  const from=CENTRAL_ID();
-  if(from===to) return toast('Source and destination must differ');
-  const t:Transfer={ id:nextId('TR-','transfers','id'), docType, docNo, txnDate:val('t-date')||nowDate(), from, to,
-    remarks:val('t-remarks'), status:'DRAFT', items:clone(draftItems), createdBy:me(), createdAt:nowStamp() };
-  state.transfers.push(t); draftItems=[]; save(); closeModal(); openTransfer(t.id); toast('Draft '+t.id+' created');
+  let nid='';
+  act(async()=>{ const r=await api('POST','transfers',{docType,docNo,txnDate:val('t-date')||nowDate(),from,to,remarks:val('t-remarks'),items:clone(draftItems)}); nid=r.id; draftItems=[]; return 'Draft '+nid+' created'; },
+    ()=>openTransfer(nid));
 }
 function dispatchTransfer(id:string){
   const t=state.transfers.find(x=>x.id===id); if(!t||t.status!=='DRAFT') return;
   for(const it of t.items){ const avail=onHand(it.code,t.from); if(it.qty>avail) return toast(`Insufficient stock for ${it.code}: need ${num(it.qty)}, have ${num(avail)}`); }
-  for(const it of t.items) addMovement({code:it.code,qty:it.qty,from:t.from,to:'TRANSIT',type:'DISPATCH',ref:t.id,txnDate:t.txnDate});
-  t.status='PENDING'; t.dispatchedBy=me(); t.dispatchedAt=nowStamp();
-  save(); renderView(); renderSidebar(); toast('Dispatched — '+num(transferDispatched(t))+' units now in transit');
+  act(async()=>{ await api('POST','transfers/'+encodeURIComponent(id)+'/dispatch'); return 'Dispatched — '+num(t.items.reduce((s,i)=>s+i.qty,0))+' units now in transit'; });
 }
 function cancelTransfer(id:string){
   const t=state.transfers.find(x=>x.id===id); if(!t||t.status!=='DRAFT') return;
-  t.status='CANCELLED'; save(); go('transfers'); toast('Draft cancelled');
+  act(async()=>{ await api('POST','transfers/'+encodeURIComponent(id)+'/cancel'); return 'Draft cancelled'; }, ()=>go('transfers'));
 }
-
 /* ===========================================================
    RECEIPT CONFIRMATION
    =========================================================== */
@@ -1038,37 +991,19 @@ function submitReceipt(id:string){
     items.push({code,accepted,damaged,short}); total+=accepted+damaged+short;
   }
   if(!items.length && !needMore.length) return toast('Enter a received quantity or a Need More quantity');
-  // Replacement order = damaged units + any "Need More" quantity, per material.
-  const reorderMap:Record<string,number>={};
-  for(const it of items){ if(it.damaged>0) reorderMap[it.code]=(reorderMap[it.code]||0)+it.damaged; }
-  for(const nm of needMore){ reorderMap[nm.code]=(reorderMap[nm.code]||0)+nm.qty; }
-  const reorder:RequestItem[]=Object.keys(reorderMap).map(code=>({code,qty:reorderMap[code]}));
-  const r:Receipt={ id:nextId('RC-','receipts','id'), transferId:t.id, receiptNo:'GRN-'+String(state.receipts.length+1).padStart(4,'0'),
-    receivedBy:val('rc-by')||me(), txnDate:val('rc-date')||nowDate(), confirmedAt:nowStamp(), remarks:val('rc-remarks'), items };
-  state.receipts.push(r);
-  for(const it of items){
-    if(it.accepted>0) addMovement({code:it.code,qty:it.accepted,from:'TRANSIT',to:t.to,type:'RECEIPT',ref:t.id,txnDate:r.txnDate,person:r.receivedBy});
-    if(it.damaged>0)  addMovement({code:it.code,qty:it.damaged, from:'TRANSIT',to:'DAMAGED',type:'DAMAGE',ref:t.id,txnDate:r.txnDate,person:r.receivedBy});
-    // short: no ledger move — stays in TRANSIT as outstanding until resolved
-  }
-  // Damage / short / "need more" automatically becomes a replacement ORDER back to Head Office.
-  const order = reorder.length ? raiseReplacementOrder(t, r, reorder, val('rc-remarks')) : null;
-  save();
-  const st=transferStatus(t);
-  if(st!=='CLOSED' && transferOutstanding(t)>0){ curTransfer=t.id; view='receipts'; renderSidebar(); renderView(); openResolvePrompt(t.id); }
-  else { go('receipts'); }
-  toast(order?('Receipt confirmed — replacement order '+order.id+' sent to Head Office for approval'):('Receipt confirmed — '+num(total)+' units processed'));
+  act(async()=>{
+    const r=await api('POST','transfers/'+encodeURIComponent(id)+'/receipts',{ txnDate:val('rc-date')||nowDate(), remarks:val('rc-remarks'), items, needMore });
+    return r.requestId?('Receipt confirmed — replacement order '+r.requestId+' sent to Head Office for approval'):('Receipt confirmed — '+num(total)+' units processed');
+  }, ()=>{
+    const t2=state.transfers.find(x=>x.id===id);
+    if(t2 && transferStatus(t2)!=='CLOSED' && transferOutstanding(t2)>0){ curTransfer=id; view='receipts'; renderSidebar(); renderView(); openResolvePrompt(id); }
+    else go('receipts');
+  });
 }
 /** Auto-raise a replacement Material Request to Head Office for the damaged / short / "need more"
     quantity on a receipt. It lands in the Purchase Manager's Approval Inbox + Notifications;
     approving it sends the materials back to the storekeeper (approve & send, one step). */
-function raiseReplacementOrder(t:Transfer, rc:Receipt, items:RequestItem[], note:string): MaterialRequest {
-  const r:MaterialRequest={ id:nextId('REQ-','requests','id'), requestedBy:rc.receivedBy||me(), txnDate:nowDate(),
-    remarks:'Replacement for damage / shortfall on '+t.id+(note?(' — '+note):''),
-    status:'PENDING', items:clone(items), createdAt:nowStamp(), fromReceipt:rc.id, fromTransfer:t.id };
-  state.requests.push(r);
-  return r;
-}
+/* replacement orders are raised by the server when a receipt records damage or 'need more' */
 /* ---- discrepancy resolution for leftover in-transit ---- */
 function openResolvePrompt(id:string){
   const t=state.transfers.find(x=>x.id===id); if(!t) return; const out=transferOutstanding(t); if(out<=0) return;
@@ -1082,17 +1017,14 @@ function openResolvePrompt(id:string){
 }
 function submitResolve(id:string){
   const t=state.transfers.find(x=>x.id===id); if(!t) return; const reason=val('rs-reason')||'Discrepancy resolution';
-  const trs=document.querySelectorAll('#layer tr[data-code]'); let n=0;
+  const trs=document.querySelectorAll('#layer tr[data-code]'); const jobs:{code:string;qty:number;action:string}[]=[];
   for(const tr of Array.from(trs)){
-    const code=(tr as HTMLElement).dataset.code!; const act=(tr.querySelector('.rs-act') as HTMLSelectElement).value;
-    const out=Math.max(0,itemOutstanding(t,code)); if(out<=0||act==='keep') continue;
-    if(act==='loss') addMovement({code,qty:out,from:'TRANSIT',to:'LOSS',type:'SHORT',ref:t.id,txnDate:nowDate(),person:me()});
-    if(act==='return') addMovement({code,qty:out,from:'TRANSIT',to:t.from,type:'SHORT',ref:t.id,txnDate:nowDate(),person:me()});
-    n++;
+    const code=(tr as HTMLElement).dataset.code!; const a=(tr.querySelector('.rs-act') as HTMLSelectElement).value;
+    const out=Math.max(0,itemOutstanding(t,code)); if(out<=0||a==='keep') continue;
+    jobs.push({code,qty:out,action:a==='loss'?'WRITEOFF':'RETURN'});
   }
-  save(); closeModal(); renderView(); renderSidebar(); toast(n?'Discrepancy resolved':'Kept in transit');
+  act(async()=>{ for(const j of jobs) await api('POST','transfers/'+encodeURIComponent(id)+'/resolve-short',{...j,note:reason}); return jobs.length?'Discrepancy resolved':'Kept in transit'; });
 }
-
 function openingOf(code:string,locId:string){
   // day-1 opening balance = sum of OPENING ledger entries into this location
   return state.movements.filter(m=>m.code===code && m.type==='OPEN' && m.to===locId).reduce((s,m)=>s+m.qty,0);
@@ -1144,13 +1076,13 @@ function openSetOpening(code:string){
     <div class="m-foot"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn" onclick="submitSetOpening('${jsid(code)}')">Save Opening</button></div></div>`);
 }
 function submitSetOpening(code:string){
-  const c=numVal('so-c'), s=numVal('so-s'), date=val('so-date')||'2026-11-01';
-  state.movements=state.movements.filter(m=>!(m.type==='OPEN'&&m.code===code));
-  if(c>0) addMovement({code,qty:c,from:'OPENING',to:CENTRAL_ID(),type:'OPEN',ref:'Opening balance',txnDate:date});
-  if(s>0) addMovement({code,qty:s,from:'OPENING',to:SITE_ID(),type:'OPEN',ref:'Opening balance',txnDate:date});
-  save(); closeModal(); renderView(); toast('Opening quantity set for '+matName(code));
+  const c=numVal('so-c'), s=numVal('so-s');
+  act(async()=>{
+    await api('POST','stock/opening',{code,locationId:CENTRAL_ID(),qty:c});
+    await api('POST','stock/opening',{code,locationId:SITE_ID(),qty:s});
+    return 'Opening quantity set for '+matName(code);
+  });
 }
-
 /* ===========================================================
    PAGE 2 — CURRENT STOCK (Initial → Movement → Current, live)
    =========================================================== */
@@ -1383,77 +1315,63 @@ function historyHTML(){
 /* ===========================================================
    USER MANAGEMENT  (Purchase Manager / Head Office only)
    =========================================================== */
-function siteNamesFor(u:AppUser){ if(u.allowedSites==='all') return 'All sites'; return store.workspaces.filter(w=>(u.allowedSites as string[]).includes(w.id)).map(w=>w.name).join(', ')||'—'; }
+let USERS:any[]=[]; let _usersLoaded=false;
+async function loadUsers(){ try{ USERS=(await api('GET','users')).filter((u:any)=>u.active); _usersLoaded=true; if(view==='users') renderView(); }catch(e:any){ toast(e.message); } }
 function usersHTML(){
+  if(canManageUsers() && !_usersLoaded){ loadUsers(); }
   if(!canManageUsers()) return empty(IC.users,'Only the Purchase Manager (Head Office) can manage users.');
-  const rows=(store.users||[]).map(u=>`<tr>
+  const rows=USERS.map(u=>`<tr>
     <td class="n b">${esc(u.username)}</td><td>${esc(u.name)}</td>
-    <td><span class="chip ${u.role==='purchase'?'c-use':u.role==='store'?'c-normal':'c-ok'}"><i></i>${esc(ROLE_TITLE[u.role])}</span></td>
-    <td>${esc(siteNamesFor(u))}</td>
+    <td><span class="chip ${u.role==='purchase'?'c-use':u.role==='store'?'c-normal':'c-ok'}"><i></i>${esc((ROLE_TITLE as any)[u.role]||'Administrator')}</span></td>
     <td class="row-act">
       <button class="ic-btn" title="Edit" onclick="openUserForm('${jsid(u.id)}')">${svg(IC.edit,15)}</button>
       ${u.id!==session!.userId?`<button class="ic-btn" title="Delete" onclick="deleteUser('${jsid(u.id)}')">${svg(IC.trash,15)}</button>`:''}
     </td></tr>`).join('');
   return `${pageTop('User Management','Create logins and control which sites each person can access.', `<button class="btn" onclick="openUserForm()">${svg(IC.plus)} Add User</button>`)}
-  <div class="panel"><table><thead><tr><th>Username</th><th>Name</th><th>Role</th><th>Sites</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
-  <div class="hint">${svg(IC.alert,14)} <b>Purchase Manager</b> sees all sites and can approve requests. <b>Storekeeper</b> & <b>Site Manager</b> are limited to the sites you tick — a storekeeper can be given access to two or more sites.</div>`;
+  <div class="panel"><table><thead><tr><th>Username</th><th>Name</th><th>Role</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+  <div class="hint">${svg(IC.alert,14)} <b>Purchase Manager</b> approves requests, dispatches materials and manages users. <b>Storekeeper</b> raises requests and confirms receipts. <b>Site Manager</b> raises requests. Passwords must be at least 8 characters.</div>`;
 }
 function openUserForm(id?:string){
-  const u=id?(store.users||[]).find(x=>x.id===id):null;
-  const chk=(wid:string)=>{ if(!u) return ''; if(u.allowedSites==='all') return 'checked'; return (u.allowedSites as string[]).includes(wid)?'checked':''; };
-  const siteBoxes=store.workspaces.map(w=>`<label class="ck"><input type="checkbox" class="u-site" value="${esc(w.id)}" ${chk(w.id)}> ${esc(w.name)}</label>`).join('');
+  const u=id?USERS.find(x=>x.id===id):null;
   openModal(`<div class="modal">${mh(IC.users, u?'Edit User':'Add User', u?'Update login & site access':'Create a new login')}
     <div class="m-body"><div class="grid2">
       <div class="fld"><label>Username <span class="req">*</span></label><input class="f" id="u-username" value="${esc(u?u.username:'')}" ${u?'disabled':''}></div>
-      <div class="fld"><label>Password <span class="req">*</span></label><input class="f" id="u-password" value="${esc(u?u.password:'')}"></div>
+      <div class="fld"><label>Password ${u?'':'<span class="req">*</span>'}</label><input class="f" id="u-password" type="password" placeholder="${u?'Leave blank to keep current':'At least 8 characters'}"></div>
       <div class="fld col2"><label>Full name <span class="req">*</span></label><input class="f" id="u-name" value="${esc(u?u.name:'')}"></div>
-      <div class="fld col2"><label>Role</label><select class="f" id="u-role" onchange="userRoleChange()">
+      <div class="fld col2"><label>Role</label><select class="f" id="u-role">
         <option value="purchase" ${u&&u.role==='purchase'?'selected':''}>Purchase Manager (Head Office — all sites)</option>
         <option value="store" ${!u||u.role==='store'?'selected':''}>Storekeeper (site store)</option>
         <option value="site" ${u&&u.role==='site'?'selected':''}>Site Manager</option>
       </select></div>
-      <div class="fld col2" id="u-sites-wrap"><label>Sites this user can access</label><div class="ck-grid">${siteBoxes}</div></div>
     </div></div>
     <div class="m-foot"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn" onclick="submitUser('${jsid(id||'')}')">${u?'Save':'Add User'}</button></div></div>`);
-  userRoleChange();
 }
-function userRoleChange(){ const r=val('u-role'); const wrap=document.getElementById('u-sites-wrap'); if(wrap) wrap.style.display=r==='purchase'?'none':''; }
+function userRoleChange(){}
 function submitUser(id:string){
   const username=val('u-username'), password=val('u-password'), name=val('u-name'), r=val('u-role') as Role;
-  if(!username||!password||!name) return toast('Username, password and name are required');
-  const sites:string[]=Array.from(document.querySelectorAll('.u-site:checked')).map(e=>(e as HTMLInputElement).value);
-  const allowedSites:string[]|'all' = r==='purchase'?'all':sites;
-  if(r!=='purchase' && !sites.length) return toast('Tick at least one site for this user');
-  store.users=store.users||[];
-  if(id){ const i=store.users.findIndex(x=>x.id===id); store.users[i]={...store.users[i], password, name, role:r, allowedSites}; }
-  else {
-    if(store.users.some(x=>x.username.toLowerCase()===username.toLowerCase())) return toast('Username already exists');
-    store.users.push({ id:'U-'+Date.now().toString(36), username, password, name, role:r, allowedSites });
-  }
-  save(); closeModal(); renderView(); toast('User '+(id?'updated':'added'));
+  if(!name||(!id&&(!username||!password))) return toast('Username, password and name are required');
+  act(async()=>{
+    if(id) await api('PATCH','users/'+encodeURIComponent(id),{name,role:r,...(password?{password}:{})});
+    else await api('POST','users',{username,name,password,role:r});
+    await loadUsers(); return 'User '+(id?'updated':'added');
+  });
 }
 function deleteUser(id:string){
-  const u=(store.users||[]).find(x=>x.id===id); if(!u) return;
-  if((store.users||[]).filter(x=>x.role==='purchase').length<=1 && u.role==='purchase') return toast('Keep at least one Purchase Manager');
-  if(!confirm('Delete user "'+u.username+'"?')) return;
-  store.users=(store.users||[]).filter(x=>x.id!==id); save(); renderView(); toast('User removed');
+  const u=USERS.find(x=>x.id===id); if(!u) return;
+  if(USERS.filter(x=>x.role==='purchase').length<=1 && u.role==='purchase') return toast('Keep at least one Purchase Manager');
+  if(!confirm('Deactivate user "'+u.username+'"? They will no longer be able to sign in.')) return;
+  act(async()=>{ await api('PATCH','users/'+encodeURIComponent(id),{active:false}); await loadUsers(); return 'User deactivated'; });
 }
-
 function settingsHTML(){
   return `${pageTop('Settings','Business configuration for the pilot')}
   <div class="panel pad" style="max-width:560px">
     <div class="fld"><label>Application Name</label><input class="f" id="s-company" value="${esc(state.settings.company)}"></div>
-    <div class="fld"><label>Current User</label><input class="f" id="s-user" value="${esc(me())}"></div>
+    <div class="fld"><label>Current User</label><input class="f" id="s-user" value="${esc(me())}" disabled></div>
     <div class="fld"><label>Low-stock Alert Threshold (Central Store)</label><input class="f" id="s-low" type="number" min="0" value="${state.settings.lowStock}"></div>
     <div class="m-foot" style="border:0;padding:12px 0 0"><button class="btn" onclick="saveSettings()">Save Settings</button></div>
-  </div>
-  <div class="panel pad" style="max-width:560px;margin-top:16px">
-    <div class="panel-h"><b>Demo Data</b></div>
-    <p style="color:var(--muted);font-size:13px;margin-bottom:12px">Reset all materials, locations, transfers and the ledger back to the seeded pilot sample.</p>
-    <button class="btn danger" onclick="if(confirm('Reset all demo data?'))resetData()">${svg(IC.trash)} Reset Demo Data</button>
   </div>`;
 }
-function saveSettings(){ state.settings.company=val('s-company')||state.settings.company; state.settings.lowStock=numVal('s-low'); save(); renderTopbar(); renderView(); toast('Settings saved'); }
+function saveSettings(){ const company=val('s-company')||state.settings.company, lowStock=numVal('s-low'); act(async()=>{ await api('PUT','settings',{company,lowStock}); return 'Settings saved'; }); }
 
 /* ===========================================================
    BOOT
@@ -1487,11 +1405,10 @@ function loginHTML(){
       <div class="fld"><label>Username</label><div class="inp"><span class="inp-ic">${svg(IC.user)}</span><input class="f" id="lg-user" placeholder="store or site" onkeydown="if(event.key==='Enter')doLogin()"></div></div>
       <div class="fld"><label>Password</label><div class="inp"><span class="inp-ic">${svg(IC.lock)}</span><input class="f" id="lg-pass" type="password" placeholder="••••••••" onkeydown="if(event.key==='Enter')doLogin()"><button class="inp-eye" id="lg-eye" onclick="togglePass()">${svg(IC.eye)}</button></div></div>
       <button class="btn red login-btn" onclick="doLogin()">${svg(IC.logout)} Sign In</button>
-      <div class="login-or">OR SIGN IN AS</div>
-      <button class="role-card" onclick="loginAs('purchase')"><div class="rc-ic amber">${svg(IC.office)}</div><div class="rc-t"><b>Purchase Manager</b><span>Head Office · All sites</span></div>${svg(IC.cright,18)}</button>
-      <button class="role-card" onclick="loginAs('store')"><div class="rc-ic red">${svg(IC.warehouse)}</div><div class="rc-t"><b>Storekeeper</b><span>R. Suresh · Central Store</span></div>${svg(IC.cright,18)}</button>
-      <button class="role-card" onclick="loginAs('site')"><div class="rc-ic blue">${svg(IC.locations)}</div><div class="rc-t"><b>Site Manager</b><span>Lloyds Metals Site · Gadchiroli</span></div>${svg(IC.cright,18)}</button>
-      <div class="login-foot">Demo — <b>purchase</b>/purchase123 · <b>store</b>/store123 · <b>site</b>/site123</div>
+      ${QUICK.length?`<div class="login-or">BETA TESTING · SIGN IN AS</div>
+      ${QUICK.includes('purchase')?`<button class="role-card" onclick="quickLogin('purchase')"><div class="rc-ic amber">${svg(IC.office)}</div><div class="rc-t"><b>Purchase Manager</b><span>Head Office · approves &amp; dispatches</span></div>${svg(IC.cright,18)}</button>`:''}
+      ${QUICK.includes('store')?`<button class="role-card" onclick="quickLogin('store')"><div class="rc-ic red">${svg(IC.warehouse)}</div><div class="rc-t"><b>Storekeeper</b><span>Raises requests · confirms receipts</span></div>${svg(IC.cright,18)}</button>`:''}
+      ${QUICK.includes('site')?`<button class="role-card" onclick="quickLogin('site')"><div class="rc-ic blue">${svg(IC.locations)}</div><div class="rc-t"><b>Site Manager</b><span>Raises material requests</span></div>${svg(IC.cright,18)}</button>`:''}`:''}
     </div></div>
   </div>`;
 }
