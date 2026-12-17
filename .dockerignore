@@ -1,0 +1,13 @@
+node_modules
+backend/node_modules
+backend/dist
+.git
+.vercel
+.env*
+data
+js
+api
+server
+middleware.ts
+vercel.json
+*.md
