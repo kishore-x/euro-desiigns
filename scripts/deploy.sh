@@ -5,7 +5,7 @@ export HOME="${HOME:-/root}"
 set -uo pipefail
 cd /opt/euro
 TARGET="${1:?usage: deploy.sh <sha>}"
-PREV="$(git rev-parse HEAD 2>/dev/null || true)"
+PREV="$(git rev-parse --verify -q HEAD 2>/dev/null || true)"
 
 healthy() {
   for _ in $(seq 1 30); do
