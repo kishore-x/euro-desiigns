@@ -11,3 +11,5 @@ backend/dist/
 backups/
 backup.sh
 src*.b64
+
+web/

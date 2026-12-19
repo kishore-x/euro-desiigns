@@ -28,8 +28,8 @@ jobs:
       - name: Frontend build
         run: |
           npm ci
-          npx tsc -p tsconfig.json
-          test -f js/app.js && test -f js/sync.js
+          npm run build:web
+          test -f web/index.html && test -f web/js/app.js && test -f web/js/sync.js
       - name: Backend typecheck, tests, build
         working-directory: backend
         run: |
