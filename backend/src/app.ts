@@ -1,6 +1,5 @@
 import { Hono, type Context } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
-import { serveStatic } from '@hono/node-server/serve-static';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
@@ -18,7 +17,7 @@ import * as R from './domain/requests.js';
 import { balances, stockView } from './domain/ledger.js';
 import { buildState } from './state.js';
 
-export interface AppOpts { db: Db; jwtSecret: string; demoPassword?: string; quickLogin?: string[]; staticDir?: string; secureCookies?: boolean }
+export interface AppOpts { db: Db; jwtSecret: string; demoPassword?: string; quickLogin?: string[]; secureCookies?: boolean }
 type Env = { Variables: { actor: Actor } };
 
 const qty = z.number().positive().finite().max(1e9);
@@ -224,16 +223,6 @@ export function createApp(o: AppOpts) {
   api.notFound(c => c.json({ error: 'not_found', message: 'No such endpoint' }, 404));
   app.route('/api', api);
 
-  /* ---------- static frontend (gated) ---------- */
-  if (o.staticDir) {
-    app.use('/*', gate as any);
-    app.use('/*', async (c, next) => {
-      const p = c.req.path;
-      if (/^\/(backend|server|api|src|migrations|node_modules|\.|data)/.test(p) || /\.(ts|md|json|sql)$/.test(p) && !p.endsWith('/manifest.json')) return c.notFound();
-      await next();
-    });
-    app.use('/*', serveStatic({ root: o.staticDir }));
-    app.get('/', serveStatic({ root: o.staticDir, path: 'index.html' }));
-  }
+  app.notFound(c => c.json({ error: 'not_found', message: 'API only: the frontend is hosted separately' }, 404));
   return app;
 }

@@ -11,3 +11,8 @@ server
 middleware.ts
 vercel.json
 *.md
+index.html
+css
+src
+scripts
+web

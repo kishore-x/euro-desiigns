@@ -15,6 +15,7 @@ healthy() {
   return 1
 }
 release() {
+  git sparse-checkout set --no-cone '/backend/' '/scripts/' '/Dockerfile' '/docker-compose.yml' '/Caddyfile' '/.dockerignore' >/dev/null 2>&1 || true
   git reset --hard --quiet "$1" || return 1
   docker compose up -d --build 2>&1 | tail -5
   healthy

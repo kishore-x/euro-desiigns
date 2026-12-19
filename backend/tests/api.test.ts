@@ -1,19 +1,14 @@
 import { beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { testDb } from './helpers.js';
 import { createApp } from '../src/app.js';
 
-const dir = mkdtempSync(join(tmpdir(), 'fe-'));
-writeFileSync(join(dir, 'index.html'), '<html>app</html>'); writeFileSync(join(dir, 'secret.ts'), 'x');
 let app: ReturnType<typeof createApp>;
 const tokens: Record<string, string> = {};
 const call = (method: string, path: string, who?: string, body?: unknown, headers: Record<string, string> = {}) =>
   app.request(path, { method, headers: { 'content-type': 'application/json', ...(who ? { authorization: 'Bearer ' + tokens[who] } : {}), ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
 
 beforeAll(async () => {
-  app = createApp({ db: await testDb(), jwtSecret: 'x'.repeat(40), demoPassword: 'demo-pass', staticDir: dir, quickLogin: ['purchase', 'store', 'site'] });
+  app = createApp({ db: await testDb(), jwtSecret: 'x'.repeat(40), demoPassword: 'demo-pass', quickLogin: ['purchase', 'store', 'site'] });
   for (const u of ['admin', 'store', 'purchase', 'site']) {
     const r = await call('POST', '/api/auth/login', undefined, { username: u, password: 'test-password-1' });
     expect(r.status).toBe(200);
@@ -95,15 +90,13 @@ describe('end-to-end flow over HTTP', () => {
   });
 });
 
-describe('static gate + quick login', () => {
+describe('api only + quick login', () => {
   const basic = { authorization: 'Basic ' + Buffer.from(':demo-pass').toString('base64') };
-  it('gates the site and the blob with the demo password', async () => {
-    expect((await app.request('/')).status).toBe(401);
-    expect((await app.request('/api/stores')).status).toBe(401);
-    expect((await app.request('/', { headers: { authorization: 'Basic ' + Buffer.from(':wrong').toString('base64') } })).status).toBe(401);
-    const r = await app.request('/', { headers: basic });
-    expect(r.status).toBe(200); expect(await r.text()).toContain('app');
-    expect((await app.request('/secret.ts', { headers: basic })).status).toBe(404);
+  it('serves no frontend: unknown paths are a JSON 404, health stays public', async () => {
+    const r = await app.request('/');
+    expect(r.status).toBe(404);
+    expect(((await r.json()) as any).error).toBe('not_found');
+    expect((await app.request('/index.html')).status).toBe(404);
     expect((await app.request('/health')).status).toBe(200);
   });
   it('beta quick-login: needs the demo gate, only for listed roles', async () => {
